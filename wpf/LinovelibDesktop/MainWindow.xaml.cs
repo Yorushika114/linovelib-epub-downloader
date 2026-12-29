@@ -26,6 +26,10 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<ResolveResultDto> _candidates = new();
     private string _lastLogLine = "";
     private DownloadMode _mode = DownloadMode.Novel;
+    private bool _downloadActive;
+    private int _novelSelectionVersion, _comicSelectionVersion;
+    private int _novelCatalogVersion, _comicCatalogVersion;
+    private int _novelSearchVersion, _comicSearchVersion;
     private readonly ObservableCollection<ChapterRow> _comicRows = new();
     private readonly Dictionary<string, ChapterRow> _comicRowsById = new();
     private readonly ObservableCollection<ResolveResultDto> _comicCandidates = new();
@@ -64,6 +68,22 @@ public partial class MainWindow : Window
         CollectionViewSource.GetDefaultView(_rows).Filter = FilterRows;
         ComicChapterGrid.ItemsSource = _comicRows;
         ComicCandidateList.ItemsSource = _comicCandidates;
+        NovelIdBox.TextChanged += (_, _) =>
+        {
+            _novelSelectionVersion++;
+            _novelCatalogVersion++;
+            _candidates.Clear();
+            _volumeRows.Clear();
+            if (_showingVolumes) ShowChapterMode();
+        };
+        ComicIdBox.TextChanged += (_, _) =>
+        {
+            _comicSelectionVersion++;
+            _comicCatalogVersion++;
+            _comicCandidates.Clear();
+            _comicVolumeRows.Clear();
+            if (_comicShowingVolumes) ShowComicChapterMode();
+        };
         CollectionViewSource.GetDefaultView(_comicRows).Filter = ComicFilterRows;
         SetDownloadMode(DownloadMode.Novel);
         UpdateTaskOverview();
@@ -152,13 +172,21 @@ public partial class MainWindow : Window
     // 三种交互由用户拍板：下载前显示卷、下载中切回章节进度；行内按钮 + 批量按钮并存；
     // 勾选优先并自动同步进「卷号」框（user 仍可手改）。
 
-    /// <summary>取小说卷列表并切到卷模式。失败只提示，不改变当前视图。</summary>
+    /// <summary>取当前小说的卷列表；切换作品或加载失败时不保留旧书的卷。</summary>
     private async Task LoadNovelVolumesAsync(string nid)
     {
+        var request = ++_novelCatalogVersion;
+        var selection = _novelSelectionVersion;
+        bool IsCurrent() => request == _novelCatalogVersion && selection == _novelSelectionVersion
+            && NovelIdBox.Text.Trim() == nid && !_downloadActive && !_shutdownStarted;
+        if (!IsCurrent()) return;
+        _volumeRows.Clear();
+        if (_showingVolumes) ShowChapterMode();
         if (string.IsNullOrWhiteSpace(nid) || !nid.All(char.IsDigit)) return;
         try
         {
             var volumes = await _bridge.CatalogAsync(nid);
+            if (!IsCurrent()) return;
             if (volumes.Count == 0)
             {
                 Report("未能取到该小说的卷列表，可仍按卷号手动下载。");
@@ -171,17 +199,25 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            Report($"取卷列表失败：{ex.Message}");
+            if (IsCurrent()) Report($"取卷列表失败：{ex.Message}");
         }
     }
 
     /// <summary>取漫画卷列表并切到卷模式。</summary>
     private async Task LoadComicVolumesAsync(string cid)
     {
+        var request = ++_comicCatalogVersion;
+        var selection = _comicSelectionVersion;
+        bool IsCurrent() => request == _comicCatalogVersion && selection == _comicSelectionVersion
+            && ComicIdBox.Text.Trim() == cid && !_downloadActive && !_shutdownStarted;
+        if (!IsCurrent()) return;
+        _comicVolumeRows.Clear();
+        if (_comicShowingVolumes) ShowComicChapterMode();
         if (string.IsNullOrWhiteSpace(cid) || !cid.All(char.IsDigit)) return;
         try
         {
             var volumes = await _bridge.CatalogComicAsync(cid);
+            if (!IsCurrent()) return;
             if (volumes.Count == 0)
             {
                 ComicReport("未能取到该漫画的卷列表，可仍按卷号手动下载。");
@@ -194,7 +230,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            ComicReport($"取卷列表失败：{ex.Message}");
+            if (IsCurrent()) ComicReport($"取卷列表失败：{ex.Message}");
         }
     }
 
@@ -447,13 +483,13 @@ public partial class MainWindow : Window
 
     private void NovelModeButton_Click(object sender, RoutedEventArgs e)
     {
-        if (!StartButton.IsEnabled || !ComicStartButton.IsEnabled) { ModeSwitchBlocked(); return; }
+        if (_downloadActive || _bridge.IsRunning || !StartButton.IsEnabled || !ComicStartButton.IsEnabled) { ModeSwitchBlocked(); return; }
         SetDownloadMode(DownloadMode.Novel);
     }
 
     private void ComicModeButton_Click(object sender, RoutedEventArgs e)
     {
-        if (!StartButton.IsEnabled || !ComicStartButton.IsEnabled) { ModeSwitchBlocked(); return; }
+        if (_downloadActive || _bridge.IsRunning || !StartButton.IsEnabled || !ComicStartButton.IsEnabled) { ModeSwitchBlocked(); return; }
         SetDownloadMode(DownloadMode.Comic);
     }
 
@@ -492,12 +528,17 @@ public partial class MainWindow : Window
             return;
         }
 
+        var request = ++_comicSearchVersion;
+        var selection = _comicSelectionVersion;
+        bool IsCurrent() => request == _comicSearchVersion && selection == _comicSelectionVersion
+            && ComicIdBox.Text.Trim() == query && !_downloadActive && !_shutdownStarted;
         ComicSearchButton.IsEnabled = false; ComicStartButton.IsEnabled = false;
         try
         {
             _comicCandidates.Clear();
             ComicStatusText.Text = $"正在按书名搜索『{query}』…";
             var results = await _bridge.ResolveComicAsync(query);
+            if (!IsCurrent()) return;
             foreach (var result in results) _comicCandidates.Add(result);
 
             if (_comicCandidates.Count == 0)
@@ -530,8 +571,8 @@ public partial class MainWindow : Window
             SetComicCentralMode(selection: true);
             ComicReport($"找到 {_comicCandidates.Count} 个候选，请在上方列表中选择书名。");
         }
-        catch (Exception ex) { ComicReport(ex.Message); }
-        finally { ComicSearchButton.IsEnabled = true; ComicStartButton.IsEnabled = true; }
+        catch (Exception ex) { if (IsCurrent()) ComicReport(ex.Message); }
+        finally { if (request == _comicSearchVersion) ComicSearchButton.IsEnabled = true; UpdateStartButtons(); }
     }
 
     private async void ComicCandidateList_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -545,6 +586,8 @@ public partial class MainWindow : Window
 
     private async void ComicStartButton_Click(object sender, RoutedEventArgs e)
     {
+        if (_downloadActive || _bridge.IsRunning) { ModeSwitchBlocked(); return; }
+        if (!ComicSearchButton.IsEnabled) { ComicReport("请等待搜索完成后再开始下载。"); return; }
         var id = ComicIdBox.Text.Trim();
         if (id.Length == 0)
         {
@@ -557,6 +600,9 @@ public partial class MainWindow : Window
             return;
         }
 
+        InvalidatePendingLookups();
+        _downloadActive = true;
+        UpdateStartButtons();
         _comicRows.Clear(); _comicRowsById.Clear(); _comicLastLogLine = ""; ComicLogBox.Clear();
         ComicProgress.Value = 0; ComicProgress.Maximum = 1; ComicProgressText.Text = "0 / 0 章";
         SetComicFilter("全部"); ShowComicChapterMode();
@@ -572,10 +618,10 @@ public partial class MainWindow : Window
                 item => Dispatcher.Invoke(() => ApplyComicEvent(item)),
                 line => Dispatcher.Invoke(() => AppendComicLog(line)));
             if (exitCode != 0 && ComicStatusText.Text is not "已在章节边界安全取消下载。")
-                ComicReport($"下载进程已退出，代码 {exitCode}。");
+                ComicReport($"下载未完成（退出码 {exitCode}）：{ComicStatusText.Text}");
         }
         catch (Exception ex) { ComicReport(ex.Message); }
-        finally { ComicStartButton.IsEnabled = true; ComicCancelButton.IsEnabled = false; }
+        finally { _downloadActive = false; UpdateStartButtons(); ComicCancelButton.IsEnabled = false; }
     }
 
     private void ComicCancelButton_Click(object sender, RoutedEventArgs e)
@@ -595,12 +641,17 @@ public partial class MainWindow : Window
 
     private async void StartButton_Click(object sender, RoutedEventArgs e)
     {
+        if (_downloadActive || _bridge.IsRunning) { ModeSwitchBlocked(); return; }
+        if (!SearchButton.IsEnabled) { Report("请等待搜索完成后再开始下载。"); return; }
         var idText = NovelIdBox.Text.Trim();
         if (idText.Length == 0) { Report("请输入小说编号或书名。"); return; }
         // 书名必须先点击「搜索」解析出编号并选定，否则禁止直接下载（保证「书名先筛选→再卷数」）。
         if (!idText.All(char.IsDigit)) { Report("书名需先解析为编号：请点击『搜索』并选定候选后再开始下载。"); return; }
         if (!double.TryParse(DelayBox.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out var delay) || delay < 0) { Report("请求间隔必须是大于等于 0 的数字。"); return; }
 
+        InvalidatePendingLookups();
+        _downloadActive = true;
+        UpdateStartButtons();
         _rows.Clear(); _rowsById.Clear(); _lastLogLine = ""; LogBox.Clear(); Progress.Value = 0; Progress.Maximum = 1; ProgressText.Text = "0 / 0 章";
         SetFilter("全部");
         // 卷列表 → 章节进度：用户拍板的交互，同一块区域两用，下载中必须切回去。
@@ -612,10 +663,32 @@ public partial class MainWindow : Window
         try
         {
             var exitCode = await _bridge.StartAsync(request, item => Dispatcher.Invoke(() => ApplyEvent(item)), line => Dispatcher.Invoke(() => AppendLog(line)));
-            if (exitCode != 0 && StatusText.Text is not "已在章节边界安全取消下载。") Report($"下载进程已退出，代码 {exitCode}。");
+            if (exitCode != 0 && StatusText.Text is not "已在章节边界安全取消下载。")
+            {
+                // 有章节失败时 main 返回非 0（避免把残缺结果当成功），界面保留
+                // 「下载结束，N 章失败。」这条具体原因；其余退出才显示通用退出码。
+                var alreadyExplained = StatusText.Text.StartsWith("下载结束，", StringComparison.Ordinal)
+                    || StatusText.Text.StartsWith("下载已停止", StringComparison.Ordinal);
+                Report(alreadyExplained ? StatusText.Text : $"下载进程已退出，代码 {exitCode}。");
+            }
         }
         catch (Exception ex) { Report(ex.Message); }
-        finally { StartButton.IsEnabled = true; CancelButton.IsEnabled = false; }
+        finally { _downloadActive = false; UpdateStartButtons(); CancelButton.IsEnabled = false; }
+    }
+
+    private void UpdateStartButtons()
+    {
+        var idle = !_downloadActive && !_bridge.IsRunning;
+        StartButton.IsEnabled = idle && SearchButton.IsEnabled;
+        ComicStartButton.IsEnabled = idle && ComicSearchButton.IsEnabled;
+    }
+
+    private void InvalidatePendingLookups()
+    {
+        _novelSelectionVersion++;
+        _comicSelectionVersion++;
+        _novelCatalogVersion++;
+        _comicCatalogVersion++;
     }
 
     private void CancelButton_Click(object sender, RoutedEventArgs e) { _bridge.RequestCancel(); CancelButton.IsEnabled = false; StatusText.Text = "将在当前章节完成后安全取消。"; AppendLog("已请求安全取消。"); }
@@ -648,13 +721,31 @@ public partial class MainWindow : Window
     {
         var text = NovelIdBox.Text.Trim();
         if (text.Length == 0) { Report("请输入小说编号或书名。"); return; }
-        if (text.All(char.IsDigit)) { Report("已是编号，无需搜索；请直接设置卷号并点击开始下载。"); return; }
+        if (text.All(char.IsDigit))
+        {
+            // 已输入编号：直接读取该作的卷列表，用户可按书名点选目标卷（目录夹有特典/短篇时
+            // 位置号与印刷卷号不一致，例如刀剑神域第 29 卷在目录的第 32 项，光看位置号会选错）。
+            SearchButton.IsEnabled = false;
+            try
+            {
+                StatusText.Text = $"已是编号 {text}，正在载入卷列表…";
+                await LoadNovelVolumesAsync(text);
+            }
+            catch (Exception ex) { Report($"取卷列表失败：{ex.Message}"); }
+            finally { SearchButton.IsEnabled = true; UpdateStartButtons(); }
+            return;
+        }
 
+        var request = ++_novelSearchVersion;
+        var selection = _novelSelectionVersion;
+        bool IsCurrent() => request == _novelSearchVersion && selection == _novelSelectionVersion
+            && NovelIdBox.Text.Trim() == text && !_downloadActive && !_shutdownStarted;
         SearchButton.IsEnabled = false; StartButton.IsEnabled = false;
         try
         {
             StatusText.Text = $"正在按书名搜索『{text}』…";
             var results = await _bridge.ResolveAsync(text);
+            if (!IsCurrent()) return;
             _candidates.Clear();
             foreach (var result in results) _candidates.Add(result);
 
@@ -688,8 +779,8 @@ public partial class MainWindow : Window
             SetCentralMode(selection: true);
             Report($"找到 {_candidates.Count} 个候选，请在上方列表中选择书名。");
         }
-        catch (Exception ex) { Report(ex.Message); }
-        finally { SearchButton.IsEnabled = true; StartButton.IsEnabled = true; }
+        catch (Exception ex) { if (IsCurrent()) Report(ex.Message); }
+        finally { if (request == _novelSearchVersion) SearchButton.IsEnabled = true; UpdateStartButtons(); }
     }
 
     private async void CandidateList_SelectionChanged(object sender, SelectionChangedEventArgs e)

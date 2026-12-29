@@ -129,6 +129,17 @@ def check_modules(report: Report) -> None:
     except Exception as exc:  # noqa: BLE001
         report.check("import wpf_bridge", False, f"{type(exc).__name__}: {exc}")
 
+    # 本地验证码识别：搜索验证 / 人机阅读验证都靠它自动填码。缺失时应用仍能运行
+    # （退回可见窗口手动输入），但分发版必须带上依赖，否则「自动输入」功能等于没有。
+    try:
+        from linovelib.captcha_solver import is_available as captcha_ocr_available
+        ok = bool(captcha_ocr_available())
+        report.check("本地验证码识别（ddddocr）", ok,
+                     "模型可用，搜索/阅读验证码可自动填写" if ok
+                     else "ddddocr 未安装或模型加载失败，只能手动输入验证码")
+    except Exception as exc:  # noqa: BLE001
+        report.check("本地验证码识别（ddddocr）", False, f"{type(exc).__name__}: {exc}")
+
 
 def check_app_launch(report: Report) -> None:
     """按应用的**真实方式**启动一次桥接——必须在子进程里做。

@@ -6,6 +6,9 @@ from bs4 import BeautifulSoup
 from .catalog import parse_novel_page
 from .fetcher import CloudflareBlockedError
 from .models import Novel
+from .search_gate import (GATE_HELP_MESSAGE, THROTTLE_MESSAGE, SearchGateError,
+                          SearchThrottled, SearchVerificationRequired,
+                          is_search_throttled, parse_search_gate)
 
 SEARCH_URL = "https://www.linovelib.com/S6/"
 # 站点自带搜索接口 /S6/?searchkey= 是「客户端渲染 + 需 Cloudflare cookie」：对脚本化
@@ -75,6 +78,11 @@ def _search_hits(name, fetcher, browser=None):
     if browser is not None:
         try:
             return _dedupe(_browser_site_hits(name, browser))
+        except SearchGateError as e:
+            # 搜索验证码 / 5 秒频控不是「查无此书」：站外引擎兜底实测也已失效
+            # （Bing 静默丢掉 site:，DDG 返回 202 挑战），继续回落只会把可行动的原因
+            # 掩盖成「未找到」。直接抛给上层展示。
+            raise ResolveError(str(e)) from e
         except Exception:
             pass  # 浏览器路径整体不可用 → 退回站外引擎兜底；不把异常冒到上层。
     for probe in (lambda n: _site_hits(n, fetcher),
@@ -91,6 +99,12 @@ def _search_hits(name, fetcher, browser=None):
 
 def _browser_site_hits(name, browser):
     html = browser.search_html(name)
+    if parse_search_gate(html) is not None:
+        # 站点「搜索验证」页（图片验证码，通过后 30 分钟免验证）是 HTTP 200，
+        # 不含 search-result-list。旧逻辑把它当权威空结果，最后提示「未找到」。
+        raise SearchVerificationRequired(GATE_HELP_MESSAGE)
+    if is_search_throttled(html):
+        raise SearchThrottled(THROTTLE_MESSAGE)
     if _looks_like_cf_challenge(html):
         # 搜索页被 Cloudflare 挑战（返回硬拦截页而非结果页）：这不是「查无此书」，
         # 不能当成权威空结果。抛出让 _search_hits 回退站外引擎兜底。

@@ -308,7 +308,7 @@ if (Test-Path $WpfSrc) {
 # `python <root>\wpf_bridge.py` 启动桥接的，而脚本目录能否进 sys.path 取决于 ._pth
 # 的配置。故这里实际调用一次桥接的 --help。
 Write-Step "验证嵌入式运行时可用"
-& $PyExe -c "import bs4, lxml, PIL, ebooklib, requests, playwright; print('    依赖导入 OK')"
+& $PyExe -B -c "import bs4, lxml, PIL, ebooklib, requests, playwright, onnxruntime; from linovelib.captcha_solver import is_available; assert is_available(); print('    依赖导入 OK（含 ddddocr 本地验证码识别）')"
 if ($LASTEXITCODE -ne 0) { throw "运行时依赖导入失败" }
 
 & $PyExe -c "import sys; print('    Python:', sys.version.split()[0])"

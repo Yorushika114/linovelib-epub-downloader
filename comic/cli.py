@@ -113,6 +113,11 @@ def main(argv=None, *, observer=None, cancel_event=None) -> int:
             done_global += done
             if cancelled:
                 return 130
+        if done_global < total_ch or total_ch == 0:
+            message = f"下载未完成：成功 {done_global}/{total_ch} 章，缺失 {total_ch - done_global} 章；请检查上方错误，已生成的 PDF 可能不完整。"
+            emit(observer, DownloadEvent("worker_failed", completed=done_global, total=total_ch, message=message))
+            print(message)
+            return 1
         emit(observer, DownloadEvent(
             "finished", completed=done_global, total=total_ch, message="下载结束。"))
 
@@ -158,6 +163,8 @@ def _download_volume(fetcher: ComicFetcher, comic: Comic, vol: Volume, out_root:
 
         try:
             jpegs, monotonic = fetcher.fetch_chapter_images(comic.id, ch, progress=on_pg)
+            if not jpegs:
+                raise ComicError("本章未取到任何图片，不能记为完成")
         except Exception as e:
             # 单章失败不再打断整卷：跳过该章、记录并继续其余章节，最后仍合成 PDF。
             # （KeyboardInterrupt 是 BaseException 不会被此捕获，仍能向上中断整个程序。）

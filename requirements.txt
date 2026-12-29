@@ -9,3 +9,5 @@ pytest>=7.4
 playwright>=1.44
 # 正文浏览器路径的可选实现；便携构建会一并冻结，供系统 Edge 使用。
 DrissionPage>=4.1
+# 本地图片验证码识别（离线 CPU，含 onnxruntime）：未安装时自动退回可见窗口手动输入。
+ddddocr>=1.5.6

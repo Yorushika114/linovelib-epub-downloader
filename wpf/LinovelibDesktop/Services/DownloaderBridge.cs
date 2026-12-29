@@ -10,11 +10,14 @@ namespace LinovelibDesktop.Services;
 public sealed class DownloaderBridge
 {
     private Process? _process;
+    private int _downloadActive;
     /// <summary>正在跑的搜索 / 取目录进程。它同样会拉起 Edge，关窗时要一起收掉（见 StopAsync）。</summary>
     private Process? _resolveProcess;
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNameCaseInsensitive = true };
     private const string EventPrefix = "@@LINOVELIB_EVENT@@";
     private const int ResolveTimeoutSeconds = 60;
+    /// <summary>小说/漫画按书名搜索的时限：含用户在可见浏览器里完成搜索验证码的时间（worker 最多等 180s）。</summary>
+    private const int ResolveModeTimeoutSeconds = 260;
 
     public async Task<int> StartAsync(DownloadRequest request, Action<DownloadEventDto> onEvent, Action<string> onLog)
     {
@@ -53,6 +56,8 @@ public sealed class DownloaderBridge
 
     private async Task<int> RunDownloadAsync(ProcessStartInfo startInfo, Action<DownloadEventDto> onEvent, Action<string> onLog)
     {
+        if (Interlocked.CompareExchange(ref _downloadActive, 1, 0) != 0)
+            throw new InvalidOperationException("已有下载任务正在运行，请先取消或等待完成。");
         var process = new Process { StartInfo = startInfo };
         _process = process;
         try
@@ -63,11 +68,12 @@ public sealed class DownloaderBridge
         {
             // Start 失败会留下一个「构造过、但从未成功启动」的 Process。之后读它的
             // HasExited 会抛 InvalidOperationException（No process is associated with
-            // this object），而 IsRunning / RequestCancel 正是靠 HasExited 判断的——
+            // this object），取消路径仍会读取它——
             // 异常会从 async void 的 OnClosing 里逃出去，把后面的「清理缓存」整段跳过。
             // 故失败即清空字段并释放。
             if (ReferenceEquals(_process, process)) _process = null;
             process.Dispose();
+            Volatile.Write(ref _downloadActive, 0);
             throw;
         }
 
@@ -83,6 +89,7 @@ public sealed class DownloaderBridge
             // 收尾必须走 finally：中间任何一步抛异常，字段都会一直指着一个已死的进程。
             if (ReferenceEquals(_process, process)) _process = null;
             process.Dispose();
+            Volatile.Write(ref _downloadActive, 0);
         }
     }
 
@@ -219,10 +226,15 @@ public sealed class DownloaderBridge
         _resolveProcess = process;
 
         // 给整个解析过程加硬性时限：站内搜索 / 站外引擎（Bing、DDG）或 Edge 关闭偶发挂起时，
-        // 不能让 SearchButton 一直被禁用导致「无法继续搜索」。超时则终止整棵进程树并返回空。
-        var deadline = Task.Delay(TimeSpan.FromSeconds(ResolveTimeoutSeconds));
+        // 不能让 SearchButton 一直被禁用导致「无法继续搜索」。超时则终止整棵进程树并报错。
+        // 书名搜索遇到「搜索验证」时会弹出可见 Edge 窗口等用户输入验证码（worker 上限 180s），
+        // 因此解析模式给 260s；取目录不涉及人工验证，仍用 60s。
+        var timeoutSeconds = mode is "--resolve" or "--resolve-comic"
+            ? ResolveModeTimeoutSeconds : ResolveTimeoutSeconds;
+        var deadline = Task.Delay(TimeSpan.FromSeconds(timeoutSeconds));
         var stderrTask = process.StandardError.ReadToEndAsync();
         var results = new List<ResolveResultDto>();
+        string? workerError = null;
         try
         {
             // 读完输出行直到 stdout EOF；一旦超时立刻终结进程，避免界面卡死。
@@ -240,8 +252,8 @@ public sealed class DownloaderBridge
                     // 静置很容易越过 60s；而开发机 Edge 已暖、cookie 已在，秒回，故这个
                     // 误报只在目标机器上出现。抛出明确异常，让界面如实提示「超时，请重试」。
                     throw new TimeoutException(
-                        $"搜索超时（{ResolveTimeoutSeconds} 秒）。首次使用或网络较慢时，" +
-                        "浏览器需要更长时间启动，请稍后重试；仍不行可改用编号。");
+                        $"搜索超时（{timeoutSeconds} 秒）。若弹出过「搜索验证」窗口，请在该窗口输入验证码并点击「验证并搜索」；" +
+                        "若未弹出，请稍后重试；仍不行可改用编号。");
                 }
                 var line = await readLine;
                 if (line is null) break; // stdout EOF
@@ -253,7 +265,8 @@ public sealed class DownloaderBridge
                     // 交由界面呈现真实原因，不要静默降级成「没有结果」。
                     if (item.Kind == "search_error" || errorKinds?.Contains(item.Kind) == true)
                     {
-                        throw new InvalidOperationException(item.Message);
+                        workerError = string.IsNullOrWhiteSpace(item.Message)
+                            ? "桥接进程报告错误。" : item.Message;
                     }
                     results.Add(item);
                 }
@@ -261,8 +274,19 @@ public sealed class DownloaderBridge
             }
             // stdout 已 EOF，但仍可能卡在进程退出（如 Edge 关闭）。同样交给时限收尾。
             await Task.WhenAny(process.WaitForExitAsync(), deadline);
-            if (!process.HasExited) TryKill(process);
-            await stderrTask;
+            if (!process.HasExited)
+            {
+                TryKill(process);
+                throw new TimeoutException($"搜索或取目录超时（{timeoutSeconds} 秒），请稍后重试。");
+            }
+            var stderr = (await stderrTask).Trim();
+            if (process.ExitCode != 0 || workerError is not null)
+            {
+                var detail = string.Join(Environment.NewLine,
+                    new[] { workerError, stderr }.Where(s => !string.IsNullOrWhiteSpace(s)));
+                if (string.IsNullOrWhiteSpace(detail)) detail = "子进程未提供错误详情。";
+                throw new InvalidOperationException($"搜索或取目录失败（退出码 {process.ExitCode}）：{detail}");
+            }
         }
         catch
         {

@@ -4,6 +4,7 @@ import pathlib
 from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 from .models import ChapterPage, Chapter, ImageAsset
+from .fetcher import is_chapter_unavailable
 
 BASE = "https://www.linovelib.com"
 
@@ -152,6 +153,10 @@ def iter_page_urls(base_url, fetcher):
         seen.add(url)
         urls.append(url)
         html = fetcher.get_html(url)
+        # linovelib 桌面版对部分书籍（如刀剑神域）返回「沒有可閱讀的章節」的下线/权限页：
+        # 不是验证码、重试无意义。若抓取器支持备用源，立即改列 bilinovel.com 的完整分页。
+        if is_chapter_unavailable(html) and hasattr(fetcher, "bilinovel_page_urls"):
+            return fetcher.bilinovel_page_urls(base_url)
         soup = BeautifulSoup(html, "lxml")
         nxt = None
         for a in soup.find_all("a", href=True):

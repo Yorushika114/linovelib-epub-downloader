@@ -3,10 +3,18 @@ import io
 import json
 import re
 import shutil
+import os
+import atexit
+import tempfile
 import requests
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urljoin
 from lxml import etree
 from PIL import Image
+from pathlib import Path
+
+from .search_gate import is_reader_gate
+from .reader_auth import (ReaderVerificationRequired, load_reader_session,
+                          obtain_reader_verification, reader_cookie_header)
 
 CHROME_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
              "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
@@ -34,6 +42,42 @@ IMAGE_HEADERS = {
     "User-Agent": CHROME_UA,
     "Referer": "https://www.linovelib.com/",
 }
+
+# bilinovel 备用源：2026-12 起 linovelib 桌面版对《刀剑神域》等书籍的章节返回
+# 「沒有可閱讀的章節 內容可能審核未通過或需要足夠的權限」（HTTP 200，非验证码/非空页，
+# 重试无意义）；同站移动端 www.bilinovel.com 带 night=1 cookie 可取到完整正文与插图。
+# 其原始 HTML 的段落后缀仍是乱序 + 隐藏诱饵，由页面脚本在浏览器内还原真序，故走
+# Playwright 本地渲染后剔除 display:none / transform:matrix(0,0,0,0,0,0) 诱饵再取文本。
+BILINOVEL_BASE = "https://www.bilinovel.com"
+BILINOVEL_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "zh-CN,zh;q=0.9",
+    "Accept-Charset": "utf-8",
+}
+BILINOVEL_COOKIES = {"night": "1"}
+
+_CHAPTER_UNAVAILABLE_MARKERS = (
+    "沒有可閱讀的章節", "没有可阅读的章节",
+    "內容可能審核未通過", "内容可能审核未通过",
+)
+
+
+def is_chapter_unavailable(html):
+    """桌面版章节页是否为「没有可阅读的章节」的确定性下线/权限页。"""
+    if not html:
+        return False
+    return any(m in html for m in _CHAPTER_UNAVAILABLE_MARKERS)
+
+
+def to_bilinovel_url(url):
+    """把 linovelib 章节/卷 URL 映射到同站 bilinovel.com。"""
+    parsed = urlparse(url)
+    if "bilinovel.com" in (parsed.netloc or "").lower():
+        return url
+    return url.replace("://www.linovelib.com", "://www.bilinovel.com").replace(
+        "://linovelib.com", "://www.bilinovel.com").replace(
+        "://w.linovelib.com", "://www.bilinovel.com")
 
 
 # 浏览器位置不是项目资源：优先尊重调用方传入的路径，再从系统 PATH 发现常用浏览器。
@@ -236,7 +280,8 @@ class Fetcher:
     """
 
     def __init__(self, delay=0.4, retries=6, timeout=15, session=None, browser_path=None,
-                 use_page_seed=False):
+                 use_page_seed=False, allow_reader_verification=True, reader_timeout=180.0,
+                 reader_state_path=None):
         self.delay = delay
         self.retries = retries
         self.timeout = timeout
@@ -248,6 +293,27 @@ class Fetcher:
         # use_page_seed 已不再叠加页码，此处仅保留字段以兼容外部显式传参（传何值均无影响）。
         self.use_page_seed = use_page_seed
         self._page = None  # 懒加载；None 表示尚未启动浏览器
+        # 人机阅读验证：章节被图片验证码拦住时，弹出可见 Edge 让用户完成一次验证，
+        # 拿到与 User-Agent 绑定的 jieqiReaderVerified cookie 后由纯 requests 请求复用。
+        self.allow_reader_verification = allow_reader_verification
+        self.reader_timeout = reader_timeout
+        self.reader_state_path = reader_state_path
+        # 用户在本次运行里关闭/超时了阅读验证窗口后，不再为后续每一章反复弹窗。
+        self._reader_declined = False
+        # bilinovel 备用源的原始页面缓存（发现分页时已取过，正文阶段直接复用，不重复请求）。
+        self._bilinovel_raw_cache = {}
+        # 备用源正文真序还原用的无头浏览器（懒加载，整次下载复用；进程退出时 atexit 关闭）。
+        self._order_pw = None
+        self._order_browser = None
+        self._order_context = None
+        self._order_page = None
+
+    def _active_reader_session(self):
+        """返回仍有效的阅读通行会话（UA + cookie）；没有/已过期返回 None。"""
+        try:
+            return load_reader_session(self.reader_state_path)
+        except Exception:
+            return None
 
     # ---------- 真浏览器（正文页真序抓取） ----------
     def _resolve_edge(self):
@@ -327,8 +393,14 @@ class Fetcher:
         拿不到【完整】正文（站点偶发对脚本式请求截断，追加「內容加載失敗…」）时重试并明确报错，
         绝不静默写入残缺/乱序正文。
         """
+        if "bilinovel.com" in (urlparse(url).netloc or "").lower():
+            return self._get_bilinovel_page_body(url)
         for _ in range(self.retries):
             html = self.get_html(url)
+            if is_chapter_unavailable(html):
+                # 确定性下线/权限页：重试只会白等数分钟，立即报错交给上层/备用源。
+                raise RuntimeError(
+                    "章节页提示「沒有可閱讀的章節」（内容可能审核未通过或权限不足）")
             if any(m in html for m in _LINES_TRUNCATED):
                 time.sleep(self.delay)
                 continue
@@ -353,6 +425,230 @@ class Fetcher:
             return title, paras, imgs
         return "", [], []
 
+    # ---------- bilinovel 备用源（night=1 完整正文 + 浏览器还原真序） ----------
+    def _fetch_bilinovel_html(self, url, use_cache=True):
+        """从 www.bilinovel.com 取原始章节 HTML（必须带 night=1，否则只给约 500 字预览）。"""
+        url = to_bilinovel_url(url)
+        if use_cache and url in self._bilinovel_raw_cache:
+            return self._bilinovel_raw_cache[url]
+        self._throttle()
+        last = None
+        for attempt in range(self.retries):
+            try:
+                kwargs = dict(headers=dict(BILINOVEL_HEADERS), timeout=self.timeout,
+                              cookies=dict(BILINOVEL_COOKIES))
+                if self.session is None:
+                    resp = requests.request("GET", url, **kwargs)
+                else:
+                    resp = self.session.request("GET", url, **kwargs)
+                resp.raise_for_status()
+                text = resp.text
+                if any(m in text for m in _LINES_TRUNCATED):
+                    last = RuntimeError("bilinovel 页面被截断（缺少 night 通行 cookie 或站点限流）")
+                    if attempt < self.retries - 1:
+                        time.sleep(_backoff(attempt, last))
+                        continue
+                    raise last
+                self._bilinovel_raw_cache[url] = text
+                return text
+            except requests.RequestException as e:
+                last = e
+                if attempt < self.retries - 1:
+                    time.sleep(_backoff(attempt, e))
+        if isinstance(last, Exception):
+            raise last
+        raise RuntimeError("bilinovel 备用源页面获取失败")
+
+    def bilinovel_page_urls(self, base_url):
+        """列出备用源的一章全部分页（按 ReadParams.url_next 跟随同 cid 的下一页）。"""
+        start = to_bilinovel_url(base_url)
+        cid, _ = chapter_and_page(start)
+        urls, seen = [], set()
+        url = start
+        while url and url not in seen:
+            seen.add(url)
+            urls.append(url)
+            try:
+                html = self._fetch_bilinovel_html(url)
+            except Exception:
+                break
+            if is_reader_gate(html):
+                break
+            m = re.search(r"url_next\s*:\s*['\"]([^'\"]*)['\"]", html)
+            if not m:
+                break
+            raw_next = m.group(1).replace("\\/", "/")
+            nxt = urljoin(url, raw_next)
+            ncid, _ = chapter_and_page(nxt)
+            if cid is None or ncid != cid:
+                break
+            if not re.search(re.escape(str(cid)) + r"(?:_\d+)?\.html$", urlparse(nxt).path):
+                break
+            url = nxt
+        return urls
+
+    def _init_order_browser(self):
+        if self._order_page is not None:
+            return self._order_page
+        try:
+            from playwright.sync_api import sync_playwright
+        except Exception as exc:
+            raise RuntimeError(f"bilinovel 正文真序还原需要 playwright：{exc}") from exc
+        self._order_pw = sync_playwright().start()
+        self._order_browser = self._order_pw.chromium.launch(
+            channel="msedge", headless=True, args=["--disable-gpu"])
+        self._order_context = self._order_browser.new_context(
+            locale="zh-CN", viewport={"width": 1280, "height": 900},
+            ignore_https_errors=True)
+
+        def _route(route):
+            try:
+                if route.request.resource_type == "image":
+                    route.abort()
+                else:
+                    route.continue_()
+            except Exception:
+                pass
+
+        self._order_context.route("**/*", _route)
+        self._order_page = self._order_context.new_page()
+        self._order_page.set_default_timeout(30000)
+        atexit.register(self.close)
+        return self._order_page
+
+    def close(self):
+        """关闭备用源排序浏览器（可重复调用；进程退出时 atexit 自动调用）。"""
+        for attr in ("_order_page", "_order_context", "_order_browser"):
+            obj = getattr(self, attr, None)
+            if obj is not None:
+                try:
+                    obj.close()
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+        if self._order_pw is not None:
+            try:
+                self._order_pw.stop()
+            except Exception:
+                pass
+            self._order_pw = None
+
+    def _render_bilinovel_html(self, html):
+        """把 bilinovel 原始章节 HTML 在无头 Edge 中跑完还原脚本，剔除隐藏诱饵段后取真序。
+
+        返回 (title, paras, image_urls)；页面无正文容器/无内容返回 None。
+        """
+        page = self._init_order_browser()
+        try:
+            root = etree.HTML(html)
+            box = root.xpath('//*[@id="acontent"]')
+            raw_n = len(box[0].xpath(".//p")) if box else 0
+        except Exception:
+            raw_n = 0
+        safe = html.replace("window.location.replace", "console.log")
+        safe = safe.replace('src="/', 'src="https://www.bilinovel.com/')
+        safe = safe.replace("src='/", "src='https://www.bilinovel.com/")
+        safe = safe.replace('href="/', 'href="https://www.bilinovel.com/')
+        safe = safe.replace("href='/", "href='https://www.bilinovel.com/")
+        fd, tmp_name = tempfile.mkstemp(prefix="linovelib_order_", suffix=".html")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(safe)
+            try:
+                page.goto(Path(tmp_name).resolve().as_uri(),
+                          wait_until="domcontentloaded", timeout=30000)
+                page.wait_for_selector("#acontent", state="visible", timeout=8000)
+            except Exception:
+                return None
+            # 正常文本页脚本会插入 20 个 transform:matrix(0,0,0,0,0,0) 的诱饵并还原真序；
+            # 等诱饵出现即说明脚本已执行（插图页 raw_n<=20 不洗牌，短暂等待后直接取）。
+            started = time.time()
+            deadline = started + 6.0
+            saw_zero = False
+            while time.time() < deadline:
+                try:
+                    state = page.evaluate(
+                        """() => {
+                          const b = document.getElementById('acontent');
+                          if (!b) return null;
+                          const ps = [...b.querySelectorAll('p')];
+                          let zero = 0;
+                          for (const el of ps) {
+                            const t = getComputedStyle(el).transform;
+                            if (t === 'matrix(0, 0, 0, 0, 0, 0)' || getComputedStyle(el).display === 'none') zero++;
+                          }
+                          return {n: ps.length, zero: zero};
+                        }"""
+                    )
+                except Exception:
+                    state = None
+                if state and state.get("zero", 0) > 0:
+                    saw_zero = True
+                    break
+                if raw_n <= 20 and time.time() - started >= 0.7:
+                    break
+                page.wait_for_timeout(160)
+            if raw_n > 20 and not saw_zero:
+                raise RuntimeError("bilinovel 正文排序脚本未生效，拒绝写入可能乱序的内容")
+            res = page.evaluate(
+                """() => {
+                  const box = document.getElementById('acontent');
+                  if (!box) return null;
+                  // 站点广告节点与提示条不属于正文。
+                  box.querySelectorAll('.csgo, .cgo, .co, .google-auto-placed, ins.adsbygoogle, center').forEach(el => el.remove());
+                  // 剔除被脚本隐藏的诱饵段（display/visibility/opacity/零矩阵变换）。
+                  const els = [...box.querySelectorAll('*')].reverse();
+                  for (const el of els) {
+                    const cs = getComputedStyle(el);
+                    if (cs.display === 'none' || cs.visibility === 'hidden' ||
+                        cs.opacity === '0' || cs.transform === 'matrix(0, 0, 0, 0, 0, 0)') {
+                      el.remove();
+                    }
+                  }
+                  const ps = [...box.querySelectorAll('p')]
+                    .map(el => (el.textContent || '').trim()).filter(Boolean);
+                  const imgs = [...box.querySelectorAll('img')]
+                    .map(el => el.getAttribute('data-src') || el.getAttribute('src') || '')
+                    .filter(u => u && !u.startsWith('data:') && !u.includes('sloading'))
+                    .map(u => u.startsWith('//') ? 'https:' + u :
+                               (u.startsWith('/') ? 'https://www.bilinovel.com' + u : u));
+                  const t = document.getElementById('atitle');
+                  return {title: t ? (t.textContent || '').trim() : '', ps: ps, imgs: imgs};
+                }"""
+            )
+        finally:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        if not res:
+            return None
+        paras = [p for p in res.get("ps", []) if p]
+        imgs = [u for u in res.get("imgs", []) if u]
+        if not paras and not imgs:
+            return None
+        return res.get("title") or "", paras, imgs
+
+    def _get_bilinovel_page_body(self, url):
+        try:
+            html = self._fetch_bilinovel_html(url)
+        except Exception:
+            return "", [], []
+        if is_reader_gate(html):
+            raise RuntimeError("bilinovel 备用源触发人机阅读验证，无法继续")
+        try:
+            res = self._render_bilinovel_html(html)
+        except RuntimeError:
+            raise
+        except Exception:
+            return "", [], []
+        if not res:
+            return "", [], []
+        title, paras, imgs = res
+        if any(m in "\n".join(paras) for m in _LINES_TRUNCATED):
+            raise RuntimeError("bilinovel 备用源正文被截断")
+        return title, paras, imgs
+
     def _throttle(self):
         if self.delay:
             time.sleep(self.delay)
@@ -363,6 +659,12 @@ class Fetcher:
         defaults = BROWSER_HEADERS if browser else IMAGE_HEADERS
         for k, v in defaults.items():
             headers.setdefault(k, v)
+        if browser:
+            # 人机阅读验证的通行 cookie 与验证时的 User-Agent 绑定：两者必须配套发送。
+            reader = self._active_reader_session()
+            if reader:
+                headers["User-Agent"] = reader["ua"]
+                headers["Cookie"] = reader_cookie_header(reader)
         # 每请求尽量用全新连接，避免服务器保持 keep-alive 而被复用产生 ReadTimeout
         headers.setdefault("Connection", "close")
         last = None
@@ -390,7 +692,30 @@ class Fetcher:
 
     def get_html(self, url, **kw):
         # 页面请求用完整浏览器头，规避站点对脚本式请求的正文截断
-        return self.get(url, browser=True, **kw).text
+        text = self.get(url, browser=True, **kw).text
+        if not is_reader_gate(text):
+            return text
+        # 章节页返回 HTTP 200 的「人机阅读验证」页：不是空页/坏页，不能靠快速重试撞过去。
+        if not self.allow_reader_verification:
+            raise ReaderVerificationRequired(
+                "章节页被站点的人机阅读验证（图片验证码）拦截，当前抓取器未开启交互验证。")
+        if self._reader_declined:
+            raise ReaderVerificationRequired(
+                "本次运行已放弃人机阅读验证（验证窗口被关闭或等待超时）；"
+                "请重新运行下载，并在弹出的 Edge 窗口里输入验证码完成验证。")
+        try:
+            obtain_reader_verification(url, timeout=self.reader_timeout,
+                                       state_path=self.reader_state_path)
+        except ReaderVerificationRequired:
+            self._reader_declined = True
+            raise
+        # 带上刚保存的 UA + cookie 重试同一 URL（get 每次都会重新读取会话文件）。
+        text = self.get(url, browser=True, **kw).text
+        if not is_reader_gate(text):
+            return text
+        raise ReaderVerificationRequired(
+            "已完成人机阅读验证，但章节页仍返回验证码页（通行 cookie 可能已失效或与请求不匹配）；"
+            "请重试下载。")
 
     def get_bytes(self, url, **kw):
         # 图片请求只带 UA + Referer（防盗链）

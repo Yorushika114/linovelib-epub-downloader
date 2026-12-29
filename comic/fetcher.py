@@ -575,7 +575,7 @@ class ComicFetcher:
             f"或本章确无图）。")
 
     def _decode_many(self, captured: dict[str, bytes], urls: list[str]) -> list[bytes]:
-        """按 urls 顺序把每张 avif 解码成 JPEG 字节；缺失的跳过。"""
+        """按 urls 顺序解码；缺页或解码失败时拒绝将本章记为完成。"""
         jpegs: list[bytes] = []
         for u in urls:
             data = captured.get(u)
@@ -584,6 +584,8 @@ class ComicFetcher:
             jpg = self._blob_decode(data)
             if jpg:
                 jpegs.append(jpg)
+        if len(jpegs) != len(urls):
+            raise ComicError(f"本章图片不完整：应有 {len(urls)} 张，成功 {len(jpegs)} 张，缺失或解码失败 {len(urls) - len(jpegs)} 张")
         return jpegs
 
     def _blob_decode(self, avif_bytes: bytes) -> bytes | None:

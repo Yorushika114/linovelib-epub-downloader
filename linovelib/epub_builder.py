@@ -211,6 +211,7 @@ def _finalize_xhtml(src, dst, title_map):
     失败时清掉半截的临时文件再抛：调用方据此走「目标被占用 → 另存为替身」的分支。
     """
     dst = pathlib.Path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(dst.parent), suffix=".epub.tmp")
     os.close(fd)
     try:

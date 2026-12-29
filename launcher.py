@@ -216,9 +216,17 @@ def _manga_loop():
 
                 if vol_idxs is None:
                     continue  # q 返回上一步 → 回 编号/书名 层
+                total = sum(len(comic.volumes[vi - 1].chapters) for vi in vol_idxs)
+                completed = 0
                 for vi in vol_idxs:
-                    _download_volume(_get_fetcher(), comic, comic.volumes[vi - 1], MANGA_DIR)
-                print("\n本次漫画下载完成。")
+                    cancelled, done = _download_volume(_get_fetcher(), comic, comic.volumes[vi - 1], MANGA_DIR)
+                    completed += done
+                    if cancelled:
+                        break
+                if total > 0 and completed == total:
+                    print("\n本次漫画下载完成。")
+                else:
+                    print(f"\n本次漫画下载未完成：成功 {completed}/{total} 章，缺失 {total - completed} 章；请检查上方错误。")
 
             except ComicError as e:
                 print(e)  # 含封禁/0 结果/无卷；不关浏览器，保留暖机会话

@@ -1,4 +1,5 @@
 import argparse
+import re
 
 
 def choose_volumes(volumes, selected):
@@ -13,12 +14,54 @@ def choose_volumes(volumes, selected):
     return result
 
 
+def volume_title_number(volume, book_title):
+    """从卷标题中取「实际卷号」：书名后面的开头数字（兼容「29 Unital…」「第29卷」「8.5 短篇集」）。"""
+    title = volume.title or ""
+    rest = title.split(book_title, 1)[1] if book_title and book_title in title else title
+    m = re.match(r"^\s*第?\s*(\d+(?:\.\d+)?)\s*(?:卷|部)?", rest)
+    if m:
+        return m.group(1)
+    m = re.search(r"第\s*(\d+(?:\.\d+)?)\s*卷", rest)
+    return m.group(1) if m else None
+
+
+def choose_volumes_by_numbers(volumes, wanted_numbers, book_title):
+    """按卷标题里的实际卷号选卷，避免目录中夹有 BD 特典/同人志/短篇时位置号偏移。
+
+    返回以卷标题数字匹配的 Volume 列表（按请求顺序，去重）；找不到时抛 ValueError。
+    """
+    def norm(num):
+        s = str(num).strip()
+        return s.rstrip("0").rstrip(".") if "." in s else s
+
+    picked, seen, missing = [], set(), []
+    for wanted in wanted_numbers:
+        target = norm(wanted)
+        matched = [v for v in volumes if norm(volume_title_number(v, book_title) or "") == target]
+        if not matched:
+            missing.append(str(wanted))
+            continue
+        for v in matched:
+            key = id(v)
+            if key not in seen:
+                seen.add(key)
+                picked.append(v)
+    if missing:
+        raise ValueError(
+            f"按标题卷号未找到：{', '.join(missing)}"
+            f"（本作可按 --volumes 用目录位置 1-{len(volumes)} 选择）")
+    return picked
+
+
 def build_parsed_args(argv):
     p = argparse.ArgumentParser(prog="linovelib", description="linovelib 小说下载并生成 EPUB")
     p.add_argument("--novel", help="小说编号，如 3095")
     p.add_argument("--name", help="小说书名（站点搜索优先，失败会提示改用编号）")
     p.add_argument("--volumes", help="选择卷（从 1 开始；支持逗号与 '-' 区间，"
                                      "如 1,3,5 或 1-3,5 或 1-3,6-8）")
+    p.add_argument("--volume-numbers",
+                   help="按卷标题里的实际卷号选择（如 29；支持逗号与 '-' 区间）。"
+                        "目录夹有特典/短篇导致位置号与卷号不一致时用它，例如刀剑神域 29")
     p.add_argument("--vol", dest="volumes_short", choices=["all"], help="下载全部卷")
     p.add_argument("--out", help="输出 epub 路径。默认每下一卷就合成该卷到 "
                                  "download/小说/<小说标题>/；多卷可选再合并整本")

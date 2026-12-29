@@ -9,5 +9,5 @@ if errorlevel 1 (
     exit /b 1
 )
 
-python launcher.py
+python "%~dp0launcher.py"
 pause

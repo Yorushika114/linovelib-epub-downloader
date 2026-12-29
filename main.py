@@ -9,9 +9,10 @@ from linovelib.catalog import (parse_catalog, parse_volume_chapters,
                                parse_volume_page)
 from linovelib.downloader import download_chapter
 from linovelib.epub_builder import build_epub
-from linovelib.cli import build_parsed_args, choose_volumes
+from linovelib.cli import build_parsed_args, choose_volumes, choose_volumes_by_numbers
 from linovelib.events import DownloadEvent, emit
 from linovelib.paths import CACHE_DIR, NOVEL_DIR
+from linovelib.reader_auth import ReaderVerificationRequired
 from linovelib import __version__
 
 # 中文 Windows 的 stdout/stderr 默认是 GBK：章节标题或内容里一旦出现 GBK 编不了的字符
@@ -313,7 +314,18 @@ def main(argv=None, *, observer=None, cancel_event=None):
         return 1
 
     # 选卷（支持逗号与 '-' 区间，如 "1-3,5"）
-    if args.volumes:
+    if getattr(args, "volume_numbers", None):
+        try:
+            wanted = _expand_volume_spec(args.volume_numbers)
+        except ValueError as e:
+            print(e)
+            return 2
+        try:
+            volumes = choose_volumes_by_numbers(volumes, wanted, novel.title)
+        except ValueError as e:
+            print(e)
+            return 2
+    elif args.volumes:
         try:
             selected = _expand_volume_spec(args.volumes)
         except ValueError as e:
@@ -397,6 +409,7 @@ def main(argv=None, *, observer=None, cancel_event=None):
     # 多卷时不再询问；只有显式 --merge 才额外补一份整本合并 EPUB。
     # --out 给了单一目标文件时不逐卷合成，全部下完再合成一个(单卷=该卷，多卷=合并本)。
     written = []
+    build_failures = []
 
     def _build(sub, out, cover):
         try:
@@ -407,6 +420,7 @@ def main(argv=None, *, observer=None, cancel_event=None):
                                          message=f"已生成：{p}"))
         except Exception as e:
             print(f"生成 EPUB 失败：{out}（{e}）")
+            build_failures.append(out)
 
     tmpdir = CACHE_DIR
     tmpdir.mkdir(exist_ok=True)
@@ -482,6 +496,21 @@ def main(argv=None, *, observer=None, cancel_event=None):
                     "chapter_finished", volume_index=vi, volume_title=vol.title,
                     chapter_id=ch.id, chapter_title=ch.title,
                     completed=completed_chapters, total=total_chapters))
+            except ReaderVerificationRequired as e:
+                # 站点的人机阅读验证没完成（用户关闭了 Edge 窗口或等待超时）：
+                # 后续章节会被同一验证挡住，继续循环只会逐章失败/反复弹窗，直接停。
+                failed.append((ch.id, ch.title))
+                print(f"  [ERR] {vol_label} 章节 {ci}/{vol_total} 失败：{ch.title or ch.id}（{e}）")
+                emit(observer, DownloadEvent(
+                    "chapter_failed", volume_index=vi, volume_title=vol.title,
+                    chapter_id=ch.id, chapter_title=ch.title,
+                    completed=completed_chapters, total=total_chapters,
+                    message=str(e)))
+                print("人机阅读验证未完成，已停止本次下载；请重新运行，并在弹出的 Edge 窗口里输入验证码。")
+                emit(observer, DownloadEvent(
+                    "finished", completed=completed_chapters, total=total_chapters,
+                    message="下载已停止：人机阅读验证未完成。"))
+                return 1
             except Exception as e:
                 failed.append((ch.id, ch.title))
                 print(f"  [ERR] {vol_label} 章节 {ci}/{vol_total} 失败：{ch.title or ch.id}（{e}）")
@@ -541,9 +570,22 @@ def main(argv=None, *, observer=None, cancel_event=None):
         print("以下章节未能下载：")
         for cid, title in failed:
             print(f"  {cid} {title}")
+    if failed or build_failures:
+        reasons = []
+        if failed:
+            reasons.append(f"{len(failed)} 章失败")
+        if build_failures:
+            reasons.append(f"{len(build_failures)} 卷 EPUB 生成失败")
+        finish_message = "下载结束，" + "、".join(reasons) + "。"
+    else:
+        finish_message = "下载结束。"
     emit(observer, DownloadEvent(
         "finished", completed=completed_chapters, total=total_chapters,
-        message="下载结束。" if not failed else f"下载结束，{len(failed)} 章失败。"))
+        message=finish_message))
+    # 有任何章节下载失败或某卷 EPUB 合成失败，退出码必须非 0：否则启动器会打印
+    # 「本次下载完成」、脚本会把残缺结果当成功，用户也不会再重跑补下失败章节。
+    if failed or build_failures:
+        return 1
     return 0
 
 

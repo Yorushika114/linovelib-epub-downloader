@@ -82,10 +82,18 @@ def run_resolve(text: str) -> int:
     except Exception:
         browser = None
     try:
-        items = resolve_hits_json(text, browser=browser)
+        with contextlib.redirect_stdout(sys.stderr):
+            items = resolve_hits_json(text, browser=browser)
+    except Exception as exc:
+        print(json.dumps({"kind": "search_error", "message": str(exc)}, ensure_ascii=False),
+              file=sys.__stdout__, flush=True)
+        return 1
     finally:
         if browser is not None:
-            browser.close()
+            try:
+                browser.close()
+            except Exception:
+                pass
     for item in items:
         print(json.dumps(item, ensure_ascii=False), file=sys.__stdout__, flush=True)
     print(json.dumps({"kind": "search_done", "total": len(items)},

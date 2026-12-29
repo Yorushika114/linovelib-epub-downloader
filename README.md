@@ -8,6 +8,7 @@
 
 - Python 3.10+
 - 依赖见 `requirements.txt`
+- `ddddocr`（含 onnxruntime）用于本地识别站点图片验证码；未安装或加载失败时会自动退回可见 Edge 窗口手动输入，不影响其余功能。
 
 ```bash
 python -m pip install -r requirements.txt
@@ -65,6 +66,7 @@ python -m pip install -r requirements.txt
 | 目标 | 示例 | 作用 |
 |---|---|---|
 | 下载一卷 | `python main.py --novel 3095 --volumes 4` | 下载目录中第 4 个卷选项 |
+| 按实际卷号下载 | `python main.py --novel 1667 --volume-numbers 29` | 按卷标题里的数字选卷（目录夹有特典/短篇时位置号会偏移，刀剑神域 29 是目录第 32 项） |
 | 下载多卷 | `python main.py --novel 3095 --volumes 1,3,5` | 仅下载指定卷，逗号之间不加空格 |
 | 下载全部 | `python main.py --novel 3095 --vol all` | 下载全部目录卷 |
 | 自定义文件位置 | `python main.py --novel 3095 --volumes 4 --out output/book.epub` | 输出到相对项目目录的 `output/` 下 |
@@ -104,6 +106,7 @@ python main.py --novel 3095
 | `--novel` | 小说编号，如 `3095`（来自小说页 URL `/novel/3095.html`） |
 | `--name` | 小说书名（用真实浏览器渲染本站搜索解析编号；无浏览器时回退 Bing / DuckDuckGo 的 `site:` 搜索） |
 | `--volumes` | 选择卷（从 1 开始，逗号分隔，如 `1,3,5`） |
+| `--volume-numbers` | 按卷标题里的实际卷号选择（如 `29`；支持逗号与 `-` 区间）。用于目录里夹有 BD 特典/同人志/短篇导致位置号与印刷卷号不一致的作品 |
 | `--vol all` | 下载全部卷 |
 | `--out` | 输出 `.epub` 路径；未传入时写入项目根目录的 `download/小说/<书名>/` |
 | `--force` | 目标 EPUB 已存在时仍重新下载并覆盖（默认检测到已存在则跳过） |
@@ -146,6 +149,11 @@ python main.py --novel 3095
 ## 说明
 
 - 按书名搜索时用真实浏览器（`RenderFetcher`，系统 Edge，headless）渲染本站搜索 `/S6/?searchkey=书名` 解析编号——这是最可靠的来源（本站自搜、结果准确）。站点搜索只对真实浏览器返回结果，脚本化 `requests` 会拿到空页；而站外引擎 Bing / DuckDuckGo 的 `site:linovelib.com` 经常限流、索引缺失或静默放宽 `site:` 操作符，仅作无浏览器环境的兜底。搜出多个候选时（可通过 TTY）会把书名和编号列出来让你选。若浏览器不可用，稳定做法是直接给出 `--novel 编号`。
+- **搜索验证**：站点对站内搜索增加了图片验证码页（「搜索验证」，通过后 30 分钟内搜索免验证）。程序优先在后台用本地 ddddocr 自动识别并提交（识别结果限制为 4 位字母数字；错误/非法会自动换图重试，最多 4 次），日志会打印 `[搜索验证] 本地 OCR 第 n/4 次：xxxx`；全部失败才弹出可见的 Edge 窗口手动输入。同一出口 IP 在短时间内错误尝试过多会收到「验证码尝试次数过多，请 5 分钟后重试」临时锁定页：程序会把它显示为明确的锁定错误（不再误报「未找到」），等待冷却后自动恢复；期间可直接输入小说编号并点「搜索」载入卷列表下载。验证状态（cookie 与当时的 User-Agent）保存在 `_tmp_dl/browser_session/linovelib_state.json`，30 分钟内在 CLI / 启动器 / WPF 之间重启程序也可复用；过期后再次自动识别。直接给 `--novel 编号` 不经过搜索，不触发搜索验证。
+- **人机阅读验证**：短时间大量读取章节后，章节页会返回图片验证码页（「人机阅读验证」）。下载过程中遇到时同样先在无头 Edge 中用本地 ddddocr 自动识别提交（最多 6 次，日志 `[人机阅读验证] 本地 OCR 第 n/6 次：xxxx`），通过后拿到的 `jieqiReaderVerified` cookie（24 小时有效，与 User-Agent 绑定）保存在 `_tmp_dl/browser_session/reader_session.json`，同一台机器继续下载会复用；自动识别不可用或 6 次都失败才弹出可见 Edge 窗口手动输入。若手动窗口被关闭或等待超过 180 秒，本次下载会停止并返回非 0，重新运行即可再次验证。
+- **退出码**：全部成功为 0；有章节下载失败、EPUB 合成失败或人机阅读验证未完成时为 1；参数错误或书名解析失败为 2；安全取消为 130。
+- **WPF 按编号载入卷列表**：在桌面界面输入纯数字编号（如 `1667`）后点击「搜索」，会直接读取该作全部卷并以卷名列出（共 32 项），可按书名点选目标卷行内的「下载」；目录夹有特典/短篇时以卷名为准，不要按位置号猜印刷卷号。书名搜索冷却期间也可用这条路径。
+- **章节备用源（bilinovel）**：2026-12 起 `linovelib.com` 桌面版对《刀剑神域》等部分作品的全部章节返回 HTTP 200 的「沒有可閱讀的章節 內容可能審核未通過或需要足夠的權限」页面（不是验证码、重试无意义）。程序检测到该页面后自动切换到同站 `www.bilinovel.com`（带 `night=1` cookie 取完整正文与插图；其原始 HTML 段落后缀是乱序并含隐藏诱饵段），用无头 Edge 执行页面自带还原脚本、剔除 `transform: matrix(0,0,0,0,0,0)` / 不可见诱饵后按真序取正文；插图仍走 `img3.readpai.com` 下载。桌面版正常可读的作品不受影响。
 - 章节存在分页（`第X页`），已自动合并为单个 EPUB 章节。
 - 请遵守目标网站的使用规则与版权要求，并设置合理请求间隔。
 - 网站页面或保护策略变化时，生成结果应先自行核验；本项目不保证第三方网站内容的完整性或顺序正确性。
@@ -189,4 +197,18 @@ powershell -ExecutionPolicy Bypass -File tools/build_dist.ps1
 python -m pytest -q
 ```
 
-测试使用本地夹具，不会下载小说内容。
+多数测试使用本地夹具，不会下载小说内容；`test_volume_row_fields_match_the_csharp_dto` 会联网检查小说目录的桥接字段。
+
+Windows 桌面桥接与控件事件另有运行时回归测试（需要 .NET 8 SDK 和 Python，使用隔离的本地测试进程）：
+
+```powershell
+dotnet run --project tests/bridge_runtime/BridgeRuntime.csproj -c Release
+```
+
+该测试覆盖重复下载拦截、取消与重新启动、搜索错误诊断、启动失败恢复，以及换书后清除旧卷列表。
+
+`tests/test_bilibili_bangumi_rank.py` 保留尚未实现的独立番剧排名功能测试。
+仅当 Python 导入路径中不存在 `bilibili_bangumi_rank` 模块时，该文件在收集阶段带原因跳过，
+不会阻断小说与漫画测试；这不表示番剧排名功能已经实现或通过验证。
+模块存在时会正常导入并收集原有测试；模块自身的导入错误（包括缺失依赖）仍会报错，不会被跳过。
+可运行 `python -m pytest -q -rs` 查看具体跳过原因。
