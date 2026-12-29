@@ -2,6 +2,7 @@
 
 import gc
 import weakref
+from pathlib import Path
 
 import pytest
 
@@ -9,7 +10,8 @@ from linovelib import fetcher as fetcher_mod
 from linovelib.fetcher import Fetcher, is_chapter_unavailable, to_bilinovel_url
 from linovelib.downloader import iter_page_urls
 from linovelib.cli import (build_parsed_args, choose_volumes_by_numbers,
-                           parse_volume_number_spec, volume_title_number)
+                           choose_volumes_smart, parse_volume_number_spec,
+                           volume_title_number)
 from linovelib.models import Volume
 
 
@@ -150,6 +152,32 @@ def test_volume_numbers_select_decimal_volume_by_title():
     assert [v.title for v in picked] == ["某书 8.5 短篇集"]
 
 
+def test_smart_volume_input_prefers_printed_number_then_falls_back_to_index():
+    book = "刀剑神域 Sword Art Online"
+    vols = _sao_like_volumes()
+    # 手填 29：标题实际卷号命中第 29 卷（目录位置 32）
+    picked = choose_volumes_smart(vols, ["29"], book)
+    assert [v.title for v in picked] == [f"{book} 29 Unital Ring"]
+    assert picked[0].title != vols[28].title  # 不是位置 29（实际第26卷）
+    # 手填 32：没有标题卷号 32，回退为目录位置 32，仍命中第 29 卷
+    picked32 = choose_volumes_smart(vols, ["32"], book)
+    assert picked32[0].title == f"{book} 29 Unital Ring"
+    # 手填 16：优先标题实际第 16 卷，而不是位置 16 的特典
+    picked16 = choose_volumes_smart(vols, ["16"], book)
+    assert picked16[0].title == f"{book} 16 Unital Ring"
+    # 支持小数与多选
+    picked_multi = choose_volumes_smart(
+        [Volume(title="某书 8 正卷"), Volume(title="某书 8.5 短篇集")], ["8.5", "1"], "某书")
+    assert [v.title for v in picked_multi] == ["某书 8.5 短篇集", "某书 8 正卷"]
+    with pytest.raises(ValueError):
+        choose_volumes_smart(vols, ["99"], book)
+
+
+def test_volume_smart_cli_flag_parses():
+    args = build_parsed_args(["--novel", "1667", "--volume-smart", "29"])
+    assert args.volume_smart == "29"
+
+
 def test_fetcher_order_browser_finalizer_releases_resources_on_gc():
     """finalize 只持有弱引用：Fetcher 被回收时关闭页面/上下文/浏览器与 Playwright 驱动。"""
     class Dummy:
@@ -172,3 +200,108 @@ def test_fetcher_order_browser_finalizer_releases_resources_on_gc():
     gc.collect()
     assert ref() is None, "Fetcher 不应被 finalize 强引用而无法回收"
     assert page.closed and context.closed and browser.closed and pw.stopped
+
+
+def test_init_order_browser_stops_playwright_if_browser_launch_fails(monkeypatch):
+    class FakeChromium:
+        def launch(self, **kwargs):
+            raise RuntimeError("simulated Edge missing")
+
+    class FakePW:
+        def __init__(self):
+            self.chromium = FakeChromium()
+            self.stopped = False
+
+        def stop(self):
+            self.stopped = True
+
+    fake = FakePW()
+
+    class FakeSyncPlaywright:
+        def start(self):
+            return fake
+
+    monkeypatch.setattr("playwright.sync_api.sync_playwright", lambda: FakeSyncPlaywright())
+    f = Fetcher(delay=0)
+    with pytest.raises(RuntimeError):
+        f._init_order_browser()
+    assert fake.stopped is True
+    assert f._order_pw is None and f._order_page is None
+
+
+GATE_HTML = (Path(__file__).parent / "fixtures" / "reader_captcha_page.html").read_text(encoding="utf-8")
+SOLVED_HTML = '<html><body><div id="acontent"><p>滑索。</p><img data-src="https://img3.readpai.com/1/1667/346118/331786.jpg"></div></body></html>'
+
+
+class _FakeResp:
+    def __init__(self, text="", content=b""):
+        self.text = text
+        self.content = content
+
+    def raise_for_status(self):
+        pass
+
+
+class _FakeCookies:
+    def __init__(self):
+        self.items = {}
+
+    def set(self, name, value, domain=None, path="/"):
+        self.items[name] = value
+
+
+class _FakeSession:
+    def __init__(self, acceptable="9642"):
+        self.cookies = _FakeCookies()
+        self.acceptable = acceptable
+        self.gets = []
+        self.posts = []
+        self.closed = False
+
+    def get(self, url, headers=None, timeout=None):
+        self.gets.append((url, headers))
+        if "checkcode.php" in url:
+            return _FakeResp(content=b"PNG")
+        return _FakeResp(text=GATE_HTML)
+
+    def post(self, url, headers=None, data=None, timeout=None):
+        self.posts.append((url, headers, data))
+        if data and data.get("search_code") == self.acceptable:
+            return _FakeResp(text=SOLVED_HTML)
+        return _FakeResp(text=GATE_HTML.replace("</main>", "<p>验证码错误或已过期，请重新输入。</p></main>"))
+
+    def close(self):
+        self.closed = True
+
+
+def test_bilinovel_reader_gate_auto_ocr_posts_challenge_and_caches_solved_html(monkeypatch):
+    fake = _FakeSession()
+    monkeypatch.setattr(fetcher_mod.requests, "Session", lambda: fake)
+    monkeypatch.setattr("linovelib.captcha_solver.solve_captcha", lambda png: "9642")
+    f = Fetcher(delay=0, retries=1, timeout=5)
+    html = f._solve_bilinovel_reader_gate(
+        "https://www.linovelib.com/novel/1667/346119.html")
+    assert html == SOLVED_HTML
+    assert fake.closed is True
+    assert fake.cookies.items.get("night") == "1"
+    assert any("checkcode.php" in u for u, _ in fake.gets)
+    assert len(fake.posts) == 1
+    post_url, post_headers, post_data = fake.posts[0]
+    assert post_url == "https://www.bilinovel.com/novel/1667/346119.html"
+    assert post_headers.get("Referer") == post_url
+    assert post_data == {"search_challenge": "5e6cfbd9d7260789268d5aa59e6b4981", "search_code": "9642"}
+    assert f._bilinovel_raw_cache[post_url] == SOLVED_HTML
+
+
+def test_bilinovel_reader_gate_retries_after_wrong_code_and_refreshes_on_invalid_ocr(monkeypatch):
+    fake = _FakeSession(acceptable="9642")
+    monkeypatch.setattr(fetcher_mod.requests, "Session", lambda: fake)
+    codes = iter([None, "1111", "9642"])
+    monkeypatch.setattr("linovelib.captcha_solver.solve_captcha", lambda png: next(codes))
+    f = Fetcher(delay=0, retries=1, timeout=5)
+    html = f._solve_bilinovel_reader_gate(
+        "https://www.bilinovel.com/novel/1667/346119.html", attempts=3)
+    assert html == SOLVED_HTML
+    assert len(fake.posts) == 2  # 第一次非法 OCR 不提交；错码后重试成功
+    assert [p[2]["search_code"] for p in fake.posts] == ["1111", "9642"]
+    assert fake.closed is True

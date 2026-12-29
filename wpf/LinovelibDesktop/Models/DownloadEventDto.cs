@@ -62,7 +62,8 @@ public sealed class VolumeRow : INotifyPropertyChanged
     public event PropertyChangedEventHandler? PropertyChanged;
 }
 
-public sealed record DownloadRequest(string NovelId, string Volumes, string Delay, string OutputPath);
+public sealed record DownloadRequest(string NovelId, string Volumes, string Delay, string OutputPath,
+    bool UseVolumeNumbers = false);
 
 /// <summary>漫画下载请求：字段语义与 DownloadRequest 不同（ComicId / --vol / 输出为目录）。</summary>
 public sealed record ComicDownloadRequest(string ComicId, string Volumes, string Delay, string OutputPath);

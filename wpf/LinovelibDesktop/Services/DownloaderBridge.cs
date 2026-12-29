@@ -29,7 +29,10 @@ public sealed class DownloaderBridge
         }
         else
         {
-            startInfo.ArgumentList.Add("--volumes"); startInfo.ArgumentList.Add(request.Volumes);
+            // 手填卷号：优先按卷标题实际卷号匹配（29 就是第29卷），找不到再按目录位置；
+            // 行内「下载」/勾选仍传目录位置，用 --volumes 保持原语义。
+            startInfo.ArgumentList.Add(request.UseVolumeNumbers ? "--volume-smart" : "--volumes");
+            startInfo.ArgumentList.Add(request.Volumes);
         }
         startInfo.ArgumentList.Add("--delay"); startInfo.ArgumentList.Add(request.Delay);
         if (!string.IsNullOrWhiteSpace(request.OutputPath))

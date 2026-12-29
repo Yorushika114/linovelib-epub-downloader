@@ -53,6 +53,9 @@ public partial class MainWindow : Window
     // N 行就是 O(N²) 加上 N 次布局过程，卷多的书上肉眼可见地卡。
     private bool _suspendVolumeSync;
     private bool _suspendComicVolumeSync;
+    // 小说「卷号」框：区分用户手填（按实际卷号智能解析）与点卷行/勾选/全选写入的目录位置。
+    private bool _syncingVolumesBox;
+    private bool _volumesBoxManual;
 
     // —— 退出收尾 ——
     // OnClosing 是 async void：先 e.Cancel = true 拦住这次关闭，异步停下载 + 清缓存，
@@ -63,6 +66,10 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        VolumesBox.TextChanged += (_, _) =>
+        {
+            if (!_syncingVolumesBox) _volumesBoxManual = true;
+        };
         ChapterGrid.ItemsSource = _rows;
         CandidateList.ItemsSource = _candidates;
         CollectionViewSource.GetDefaultView(_rows).Filter = FilterRows;
@@ -395,7 +402,7 @@ public partial class MainWindow : Window
     private void SelectAllButton_Click(object sender, RoutedEventArgs e)
     {
         SetAllSelected(_volumeRows, true, ref _suspendVolumeSync);
-        SyncVolumesToBox(_volumeRows, VolumesBox);
+        SyncNovelVolumesFromRows();
         UpdateVolumeOverview();
     }
 
@@ -407,12 +414,32 @@ public partial class MainWindow : Window
     }
 
     /// <summary>勾选优先：把当前勾中的卷号（逗号分隔）写回「卷号」框，用户仍可手改。</summary>
-    private static void SyncVolumesToBox(IEnumerable<VolumeRow> rows, TextBox box)
+    private static bool SyncVolumesToBox(IEnumerable<VolumeRow> rows, TextBox box)
     {
         var picked = rows.Where(r => r.IsSelected).Select(r => r.Index).OrderBy(i => i).ToList();
         // 勾选为空时不覆盖用户手写的卷号——否则取消勾选会把 "all" 抹成空串。
-        if (picked.Count == 0) return;
+        if (picked.Count == 0) return false;
         box.Text = string.Join(",", picked);
+        return true;
+    }
+
+    /// <summary>卷行勾选/全选写入的是目录位置（不是印刷卷号），不标记为手填。</summary>
+    private void SyncNovelVolumesFromRows()
+    {
+        _syncingVolumesBox = true;
+        try
+        {
+            if (SyncVolumesToBox(_volumeRows, VolumesBox)) _volumesBoxManual = false;
+        }
+        finally { _syncingVolumesBox = false; }
+    }
+
+    private void SetNovelVolumesBox(string text, bool manual = false)
+    {
+        _syncingVolumesBox = true;
+        try { VolumesBox.Text = text; }
+        finally { _syncingVolumesBox = false; }
+        _volumesBoxManual = manual;
     }
 
     private void VolumeRow_PropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
@@ -420,7 +447,12 @@ public partial class MainWindow : Window
         if (e.PropertyName != nameof(VolumeRow.IsSelected)) return;
         // 批量期间只赋值，汇总放到批次结束后做一次（见 SetAllSelected）。
         if (_suspendVolumeSync) return;
-        SyncVolumesToBox(_volumeRows, VolumesBox);
+        _syncingVolumesBox = true;
+        try
+        {
+            if (SyncVolumesToBox(_volumeRows, VolumesBox)) _volumesBoxManual = false;
+        }
+        finally { _syncingVolumesBox = false; }
         UpdateVolumeOverview();
     }
 
@@ -443,7 +475,7 @@ public partial class MainWindow : Window
         }
         else
         {
-            VolumesBox.Text = row.Index.ToString(CultureInfo.InvariantCulture);
+            SetNovelVolumesBox(row.Index.ToString(CultureInfo.InvariantCulture));
             StartButton_Click(this, new RoutedEventArgs());
         }
     }
@@ -452,7 +484,7 @@ public partial class MainWindow : Window
     {
         var picked = _volumeRows.Where(r => r.IsSelected).Select(r => r.Index).OrderBy(i => i).ToList();
         if (picked.Count == 0) { Report("请先勾选要下载的卷。"); return; }
-        VolumesBox.Text = string.Join(",", picked);
+        SetNovelVolumesBox(string.Join(",", picked));
         Report($"准备下载 {picked.Count} 卷：{VolumesBox.Text}");
         StartButton_Click(this, new RoutedEventArgs());
     }
@@ -659,7 +691,11 @@ public partial class MainWindow : Window
         UpdateTaskOverview();
         SetCentralMode(selection: false);
         StartButton.IsEnabled = false; CancelButton.IsEnabled = true; StatusText.Text = "正在启动下载任务…";
-        var request = new DownloadRequest(idText, string.IsNullOrWhiteSpace(VolumesBox.Text) ? "all" : VolumesBox.Text.Trim(), delay.ToString(CultureInfo.InvariantCulture), OutputBox.Text.Trim());
+        var volumesText = string.IsNullOrWhiteSpace(VolumesBox.Text) ? "all" : VolumesBox.Text.Trim();
+        var useVolumeNumbers = _volumesBoxManual
+            && !string.Equals(volumesText, "all", StringComparison.OrdinalIgnoreCase);
+        var request = new DownloadRequest(idText, volumesText, delay.ToString(CultureInfo.InvariantCulture),
+            OutputBox.Text.Trim(), useVolumeNumbers);
         try
         {
             var exitCode = await _bridge.StartAsync(request, item => Dispatcher.Invoke(() => ApplyEvent(item)), line => Dispatcher.Invoke(() => AppendLog(line)));

@@ -460,6 +460,105 @@ class Fetcher:
             raise last
         raise RuntimeError("bilinovel 备用源页面获取失败")
 
+    def _solve_bilinovel_reader_gate(self, url, attempts=4):
+        """备用源自身的人机阅读验证：同 session 取图 → OCR → POST challenge/code → 取正文。
+
+        仅在备用源返回「人机阅读验证」页时触发；成功返回完整章节 HTML 并更新缓存，
+        失败/识别次数耗尽抛 RuntimeError（不写空页，也不退回乱序内容）。
+        """
+        from .search_gate import parse_reader_gate, search_attempts_lock_message
+        from .captcha_solver import solve_captcha
+
+        url = to_bilinovel_url(url)
+        attempts = max(1, int(attempts))
+        session = requests.Session()
+        try:
+            host = urlparse(url).hostname or "www.bilinovel.com"
+            session.cookies.set("night", "1", domain=host, path="/")
+            base_headers = dict(BILINOVEL_HEADERS)
+
+            def _get(u, referer=None):
+                headers = dict(base_headers)
+                if referer:
+                    headers["Referer"] = referer
+                resp = session.get(u, headers=headers, timeout=self.timeout)
+                resp.raise_for_status()
+                return resp
+
+            try:
+                html = _get(url).text
+            except Exception as exc:
+                raise RuntimeError(f"bilinovel 备用源人机验证页面获取失败：{exc}") from exc
+
+            last_error = None
+            for _attempt in range(attempts):
+                lock_msg = search_attempts_lock_message(html)
+                if lock_msg:
+                    raise RuntimeError(lock_msg)
+                gate = parse_reader_gate(html, url)
+                if gate is None:
+                    if any(m in html for m in _LINES_TRUNCATED):
+                        raise RuntimeError("bilinovel 备用源正文被截断")
+                    self._bilinovel_raw_cache[url] = html
+                    return html
+
+                self._throttle()
+                code = None
+                try:
+                    img_resp = _get(gate.image_url, referer=url)
+                    code = solve_captcha(img_resp.content)
+                except Exception as exc:
+                    last_error = exc
+                if not code:
+                    # 模型不可用/结果非法：不提交，重新拉章节页换一张图。
+                    try:
+                        html = _get(url).text
+                    except Exception as exc:
+                        raise RuntimeError(f"bilinovel 备用源刷新验证码失败：{exc}") from exc
+                    continue
+
+                form = {"search_challenge": gate.challenge, "search_code": code}
+                if gate.searchkey:
+                    form["searchkey"] = gate.searchkey
+                    form["searchtype"] = gate.searchtype or "all"
+                self._throttle()
+                try:
+                    post = session.post(url, headers={**base_headers, "Referer": url},
+                                        data=form, timeout=self.timeout)
+                    post.raise_for_status()
+                    html = post.text
+                except Exception as exc:
+                    last_error = exc
+                    try:
+                        html = _get(url).text
+                    except Exception as exc2:
+                        raise RuntimeError(f"bilinovel 备用源验证提交失败：{exc2}") from exc2
+                    continue
+
+                lock_msg = search_attempts_lock_message(html)
+                if lock_msg:
+                    raise RuntimeError(lock_msg)
+                if not is_reader_gate(html):
+                    if any(m in html for m in _LINES_TRUNCATED):
+                        raise RuntimeError("bilinovel 备用源正文被截断")
+                    self._bilinovel_raw_cache[url] = html
+                    return html
+                # 仍是验证页：重新 GET 一次拿新 challenge 再试。
+                try:
+                    html = _get(url).text
+                except Exception as exc:
+                    last_error = exc
+
+            msg = f"bilinovel 备用源人机阅读验证自动识别未通过（已尝试 {attempts} 次）"
+            if last_error:
+                msg += f"：{last_error}"
+            raise RuntimeError(msg)
+        finally:
+            try:
+                session.close()
+            except Exception:
+                pass
+
     def bilinovel_page_urls(self, base_url):
         """列出备用源的一章全部分页（按 ReadParams.url_next 跟随同 cid 的下一页）。"""
         start = to_bilinovel_url(base_url)
@@ -474,7 +573,10 @@ class Fetcher:
             except Exception:
                 break
             if is_reader_gate(html):
-                break
+                try:
+                    html = self._solve_bilinovel_reader_gate(url)
+                except Exception:
+                    break
             m = re.search(r"url_next\s*:\s*['\"]([^'\"]*)['\"]", html)
             if not m:
                 break
@@ -495,31 +597,42 @@ class Fetcher:
             from playwright.sync_api import sync_playwright
         except Exception as exc:
             raise RuntimeError(f"bilinovel 正文真序还原需要 playwright：{exc}") from exc
-        self._order_pw = sync_playwright().start()
-        self._order_browser = self._order_pw.chromium.launch(
-            channel="msedge", headless=True, args=["--disable-gpu"])
-        self._order_context = self._order_browser.new_context(
-            locale="zh-CN", viewport={"width": 1280, "height": 900},
-            ignore_https_errors=True)
+        try:
+            self._order_pw = sync_playwright().start()
+            self._order_browser = self._order_pw.chromium.launch(
+                channel="msedge", headless=True, args=["--disable-gpu"])
+            self._order_context = self._order_browser.new_context(
+                locale="zh-CN", viewport={"width": 1280, "height": 900},
+                ignore_https_errors=True)
 
-        def _route(route):
-            try:
-                if route.request.resource_type == "image":
-                    route.abort()
-                else:
-                    route.continue_()
-            except Exception:
-                pass
+            def _route(route):
+                try:
+                    if route.request.resource_type == "image":
+                        route.abort()
+                    else:
+                        route.continue_()
+                except Exception:
+                    pass
 
-        self._order_context.route("**/*", _route)
-        self._order_page = self._order_context.new_page()
-        self._order_page.set_default_timeout(30000)
-        # 用 weakref.finalize 而不是 atexit.register(self.close)：后者持有 self 的强引用，
-        # 会让 Fetcher（连同无头 Edge）在 launcher.py 这类长驻循环里永不释放。finalize
-        # 只持弱引用，main() 返回后对象被回收即自动关闭浏览器；进程退出时同样会触发。
-        self._order_finalizer = weakref.finalize(
-            self, Fetcher._close_order_resources,
-            self._order_page, self._order_context, self._order_browser, self._order_pw)
+            self._order_context.route("**/*", _route)
+            self._order_page = self._order_context.new_page()
+            self._order_page.set_default_timeout(30000)
+            # 用 weakref.finalize 而不是 atexit.register(self.close)：后者持有 self 的强引用，
+            # 会让 Fetcher（连同无头 Edge）在 launcher.py 这类长驻循环里永不释放。finalize
+            # 只持弱引用，main() 返回后对象被回收即自动关闭浏览器；进程退出时同样会触发。
+            self._order_finalizer = weakref.finalize(
+                self, Fetcher._close_order_resources,
+                self._order_page, self._order_context, self._order_browser, self._order_pw)
+        except Exception:
+            # 初始化中途失败（如 Edge 不存在/启动超时）也要收掉已经启动的 Playwright 驱动，
+            # 否则每次重试都会漏一个子进程；此时 finalizer 还没注册，必须显式清理。
+            self._close_order_resources(self._order_page, self._order_context,
+                                        self._order_browser, self._order_pw)
+            self._order_page = None
+            self._order_context = None
+            self._order_browser = None
+            self._order_pw = None
+            raise
         return self._order_page
 
     @staticmethod
@@ -655,7 +768,7 @@ class Fetcher:
         except Exception:
             return "", [], []
         if is_reader_gate(html):
-            raise RuntimeError("bilinovel 备用源触发人机阅读验证，无法继续")
+            html = self._solve_bilinovel_reader_gate(url)
         try:
             res = self._render_bilinovel_html(html)
         except RuntimeError:

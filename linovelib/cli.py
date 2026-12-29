@@ -25,19 +25,21 @@ def volume_title_number(volume, book_title):
     return m.group(1) if m else None
 
 
+def _norm_volume_number(num):
+    s = str(num).strip()
+    return s.rstrip("0").rstrip(".") if "." in s else s
+
+
 def choose_volumes_by_numbers(volumes, wanted_numbers, book_title):
     """按卷标题里的实际卷号选卷，避免目录中夹有 BD 特典/同人志/短篇时位置号偏移。
 
     返回以卷标题数字匹配的 Volume 列表（按请求顺序，去重）；找不到时抛 ValueError。
     """
-    def norm(num):
-        s = str(num).strip()
-        return s.rstrip("0").rstrip(".") if "." in s else s
-
     picked, seen, missing = [], set(), []
     for wanted in wanted_numbers:
-        target = norm(wanted)
-        matched = [v for v in volumes if norm(volume_title_number(v, book_title) or "") == target]
+        target = _norm_volume_number(wanted)
+        matched = [v for v in volumes
+                   if _norm_volume_number(volume_title_number(v, book_title) or "") == target]
         if not matched:
             missing.append(str(wanted))
             continue
@@ -50,6 +52,36 @@ def choose_volumes_by_numbers(volumes, wanted_numbers, book_title):
         raise ValueError(
             f"按标题卷号未找到：{', '.join(missing)}"
             f"（本作可按 --volumes 用目录位置 1-{len(volumes)} 选择）")
+    return picked
+
+
+def choose_volumes_smart(volumes, wanted_numbers, book_title):
+    """手填卷号的智能解析：优先按卷标题里的实际卷号匹配，找不到再按目录位置。
+
+    用于 WPF 手填「卷号」框：输入 29 对《刀剑神域》选中实际第 29 卷（目录位置 32）；
+    输入 32 因没有标题卷号 32，则回退为目录位置 32（仍是第 29 卷）；特典/短篇等
+    无数字卷号仍可通过目录位置或点卷行下载。"""
+    picked, seen, missing = [], set(), []
+    for wanted in wanted_numbers:
+        target = _norm_volume_number(wanted)
+        matched = [v for v in volumes
+                   if _norm_volume_number(volume_title_number(v, book_title) or "") == target]
+        if not matched and str(wanted).isdigit():
+            idx = int(str(wanted))
+            if 1 <= idx <= len(volumes):
+                matched = [volumes[idx - 1]]
+        if not matched:
+            missing.append(str(wanted))
+            continue
+        for v in matched:
+            key = id(v)
+            if key not in seen:
+                seen.add(key)
+                picked.append(v)
+    if missing:
+        raise ValueError(
+            f"卷号未找到：{', '.join(missing)}"
+            f"（可按实际卷号或目录位置 1-{len(volumes)} 重试）")
     return picked
 
 
@@ -84,6 +116,9 @@ def build_parsed_args(argv):
     p.add_argument("--volume-numbers",
                    help="按卷标题里的实际卷号选择（如 29 或 8.5；支持逗号与 '-' 区间）。"
                         "目录夹有特典/短篇导致位置号与卷号不一致时用它，例如刀剑神域 29")
+    p.add_argument("--volume-smart",
+                   help="手填卷号的智能解析：先按卷标题实际卷号匹配，找不到再按目录位置；"
+                        "供 WPF 手填卷号使用（如刀剑神域 29 → 实际第29卷，32 → 目录位置32）")
     p.add_argument("--vol", dest="volumes_short", choices=["all"], help="下载全部卷")
     p.add_argument("--out", help="输出 epub 路径。默认每下一卷就合成该卷到 "
                                  "download/小说/<小说标题>/；多卷可选再合并整本")

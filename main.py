@@ -10,7 +10,7 @@ from linovelib.catalog import (parse_catalog, parse_volume_chapters,
 from linovelib.downloader import download_chapter
 from linovelib.epub_builder import build_epub
 from linovelib.cli import (build_parsed_args, choose_volumes, choose_volumes_by_numbers,
-                           parse_volume_number_spec)
+                           choose_volumes_smart, parse_volume_number_spec)
 from linovelib.events import DownloadEvent, emit
 from linovelib.paths import CACHE_DIR, NOVEL_DIR
 from linovelib.reader_auth import ReaderVerificationRequired
@@ -267,7 +267,11 @@ def main(argv=None, *, observer=None, cancel_event=None):
     # （合成中途被打断、或用户手放的同名占位）若被当成「下过了」，就会永久跳过。
     if args.out and not args.force:
         if _is_complete_epub(args.out):
-            print(f"已存在，跳过：{args.out}")
+            msg = f"已存在，跳过：{args.out}"
+            print(msg)
+            # 自定义 --out 提前返回也必须发 finished：否则 WPF 收不到任何事件，
+            # 状态会永远停在「正在启动下载任务…」，虽然进程已经以 0 退出。
+            emit(observer, DownloadEvent("finished", message=msg))
             return 0
         if pathlib.Path(args.out).exists():
             print(f"已存在但不完整，重新生成：{args.out}")
@@ -315,7 +319,18 @@ def main(argv=None, *, observer=None, cancel_event=None):
         return 1
 
     # 选卷（支持逗号与 '-' 区间，如 "1-3,5"）
-    if getattr(args, "volume_numbers", None):
+    if getattr(args, "volume_smart", None):
+        try:
+            wanted = parse_volume_number_spec(args.volume_smart)
+        except ValueError as e:
+            print(e)
+            return 2
+        try:
+            volumes = choose_volumes_smart(volumes, wanted, novel.title)
+        except ValueError as e:
+            print(e)
+            return 2
+    elif getattr(args, "volume_numbers", None):
         try:
             wanted = parse_volume_number_spec(args.volume_numbers)
         except ValueError as e:
