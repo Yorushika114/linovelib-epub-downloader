@@ -1,12 +1,15 @@
 """bilinovel 备用源（桌面版章节下线/权限页）的回归测试，全部离线。"""
 
+import gc
+import weakref
+
 import pytest
 
 from linovelib import fetcher as fetcher_mod
 from linovelib.fetcher import Fetcher, is_chapter_unavailable, to_bilinovel_url
 from linovelib.downloader import iter_page_urls
 from linovelib.cli import (build_parsed_args, choose_volumes_by_numbers,
-                           volume_title_number)
+                           parse_volume_number_spec, volume_title_number)
 from linovelib.models import Volume
 
 
@@ -129,3 +132,43 @@ def test_volume_numbers_cli_flag_and_missing_number_error():
     with pytest.raises(ValueError) as ei:
         choose_volumes_by_numbers(_sao_like_volumes(), [99], "刀剑神域 Sword Art Online")
     assert "未找到" in str(ei.value)
+
+
+def test_volume_numbers_spec_accepts_decimal_and_integer_ranges():
+    assert parse_volume_number_spec("8.5") == ["8.5"]
+    assert parse_volume_number_spec("1-3,8.5,29") == ["1", "2", "3", "8.5", "29"]
+    assert parse_volume_number_spec("5-3") == ["3", "4", "5"]
+    assert parse_volume_number_spec("") == []
+    with pytest.raises(ValueError):
+        parse_volume_number_spec("abc")
+
+
+def test_volume_numbers_select_decimal_volume_by_title():
+    vols = [Volume(title="某书 8 正卷"), Volume(title="某书 8.5 短篇集"),
+            Volume(title="某书 9 正卷")]
+    picked = choose_volumes_by_numbers(vols, ["8.5"], "某书")
+    assert [v.title for v in picked] == ["某书 8.5 短篇集"]
+
+
+def test_fetcher_order_browser_finalizer_releases_resources_on_gc():
+    """finalize 只持有弱引用：Fetcher 被回收时关闭页面/上下文/浏览器与 Playwright 驱动。"""
+    class Dummy:
+        closed = False
+        stopped = False
+
+        def close(self):
+            self.closed = True
+
+        def stop(self):
+            self.stopped = True
+
+    page, context, browser, pw = Dummy(), Dummy(), Dummy(), Dummy()
+    f = Fetcher(delay=0)
+    f._order_page, f._order_context, f._order_browser, f._order_pw = page, context, browser, pw
+    f._order_finalizer = weakref.finalize(
+        f, Fetcher._close_order_resources, page, context, browser, pw)
+    ref = weakref.ref(f)
+    del f
+    gc.collect()
+    assert ref() is None, "Fetcher 不应被 finalize 强引用而无法回收"
+    assert page.closed and context.closed and browser.closed and pw.stopped

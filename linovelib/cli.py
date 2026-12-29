@@ -53,6 +53,28 @@ def choose_volumes_by_numbers(volumes, wanted_numbers, book_title):
     return picked
 
 
+def parse_volume_number_spec(spec):
+    """解析 --volume-numbers：逗号分隔；整数区间 a-b；也支持 8.5 这类小数卷号。"""
+    if not spec:
+        return []
+    out = []
+    for part in str(spec).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        m = re.fullmatch(r"(\d+)\s*-\s*(\d+)", part)
+        if m:
+            lo, hi = int(m.group(1)), int(m.group(2))
+            if lo > hi:
+                lo, hi = hi, lo
+            out.extend(str(x) for x in range(lo, hi + 1))
+        elif re.fullmatch(r"\d+(?:\.\d+)?", part):
+            out.append(part)
+        else:
+            raise ValueError(f"无法解析卷号：{part!r}")
+    return list(dict.fromkeys(out))
+
+
 def build_parsed_args(argv):
     p = argparse.ArgumentParser(prog="linovelib", description="linovelib 小说下载并生成 EPUB")
     p.add_argument("--novel", help="小说编号，如 3095")
@@ -60,7 +82,7 @@ def build_parsed_args(argv):
     p.add_argument("--volumes", help="选择卷（从 1 开始；支持逗号与 '-' 区间，"
                                      "如 1,3,5 或 1-3,5 或 1-3,6-8）")
     p.add_argument("--volume-numbers",
-                   help="按卷标题里的实际卷号选择（如 29；支持逗号与 '-' 区间）。"
+                   help="按卷标题里的实际卷号选择（如 29 或 8.5；支持逗号与 '-' 区间）。"
                         "目录夹有特典/短篇导致位置号与卷号不一致时用它，例如刀剑神域 29")
     p.add_argument("--vol", dest="volumes_short", choices=["all"], help="下载全部卷")
     p.add_argument("--out", help="输出 epub 路径。默认每下一卷就合成该卷到 "

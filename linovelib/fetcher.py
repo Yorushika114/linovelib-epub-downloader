@@ -4,8 +4,8 @@ import json
 import re
 import shutil
 import os
-import atexit
 import tempfile
+import weakref
 import requests
 from urllib.parse import urlparse, urljoin
 from lxml import etree
@@ -307,6 +307,7 @@ class Fetcher:
         self._order_browser = None
         self._order_context = None
         self._order_page = None
+        self._order_finalizer = None
 
     def _active_reader_session(self):
         """返回仍有效的阅读通行会话（UA + cookie）；没有/已过期返回 None。"""
@@ -513,25 +514,44 @@ class Fetcher:
         self._order_context.route("**/*", _route)
         self._order_page = self._order_context.new_page()
         self._order_page.set_default_timeout(30000)
-        atexit.register(self.close)
+        # 用 weakref.finalize 而不是 atexit.register(self.close)：后者持有 self 的强引用，
+        # 会让 Fetcher（连同无头 Edge）在 launcher.py 这类长驻循环里永不释放。finalize
+        # 只持弱引用，main() 返回后对象被回收即自动关闭浏览器；进程退出时同样会触发。
+        self._order_finalizer = weakref.finalize(
+            self, Fetcher._close_order_resources,
+            self._order_page, self._order_context, self._order_browser, self._order_pw)
         return self._order_page
 
-    def close(self):
-        """关闭备用源排序浏览器（可重复调用；进程退出时 atexit 自动调用）。"""
-        for attr in ("_order_page", "_order_context", "_order_browser"):
-            obj = getattr(self, attr, None)
+    @staticmethod
+    def _close_order_resources(page, context, browser, pw):
+        for obj in (page, context, browser):
             if obj is not None:
                 try:
                     obj.close()
                 except Exception:
                     pass
-                setattr(self, attr, None)
-        if self._order_pw is not None:
+        if pw is not None:
             try:
-                self._order_pw.stop()
+                pw.stop()
             except Exception:
                 pass
-            self._order_pw = None
+
+    def close(self):
+        """关闭备用源排序浏览器（可重复调用；对象被回收或进程退出时也会自动调用）。"""
+        finalizer = self._order_finalizer
+        self._order_finalizer = None
+        if finalizer is not None:
+            try:
+                finalizer()  # 触发一次后即失效，重复调用无副作用
+            except Exception:
+                pass
+        else:
+            self._close_order_resources(self._order_page, self._order_context,
+                                        self._order_browser, self._order_pw)
+        self._order_page = None
+        self._order_context = None
+        self._order_browser = None
+        self._order_pw = None
 
     def _render_bilinovel_html(self, html):
         """把 bilinovel 原始章节 HTML 在无头 Edge 中跑完还原脚本，剔除隐藏诱饵段后取真序。

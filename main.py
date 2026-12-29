@@ -9,7 +9,8 @@ from linovelib.catalog import (parse_catalog, parse_volume_chapters,
                                parse_volume_page)
 from linovelib.downloader import download_chapter
 from linovelib.epub_builder import build_epub
-from linovelib.cli import build_parsed_args, choose_volumes, choose_volumes_by_numbers
+from linovelib.cli import (build_parsed_args, choose_volumes, choose_volumes_by_numbers,
+                           parse_volume_number_spec)
 from linovelib.events import DownloadEvent, emit
 from linovelib.paths import CACHE_DIR, NOVEL_DIR
 from linovelib.reader_auth import ReaderVerificationRequired
@@ -316,7 +317,7 @@ def main(argv=None, *, observer=None, cancel_event=None):
     # 选卷（支持逗号与 '-' 区间，如 "1-3,5"）
     if getattr(args, "volume_numbers", None):
         try:
-            wanted = _expand_volume_spec(args.volume_numbers)
+            wanted = parse_volume_number_spec(args.volume_numbers)
         except ValueError as e:
             print(e)
             return 2
